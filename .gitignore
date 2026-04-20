@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# local reference clone
+rtl-timer-src/
+
+# temporary artifacts
+.tmp_docs/
+.masterrtl/
