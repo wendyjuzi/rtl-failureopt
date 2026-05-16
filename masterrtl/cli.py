@@ -25,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MasterRTL prototype CLI")
     parser.add_argument("--iterations", type=int, default=120)
     parser.add_argument("--rollout-depth", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--memory-path", type=str, default=".masterrtl/failure_memory.json")
     parser.add_argument("--timing-violation-threshold", type=float, default=-0.15)
     parser.add_argument("--disable-semantic-penalty", action="store_true")
@@ -32,6 +33,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rtl-timer-timing-model", type=str, default="")
     parser.add_argument("--rtl-timer-area-model", type=str, default="")
     parser.add_argument("--rtl-timer-power-model", type=str, default="")
+    parser.add_argument("--enable-yosys-calibration", action="store_true")
+    parser.add_argument("--yosys-sample-every", type=int, default=50)
+    parser.add_argument("--yosys-max-samples", type=int, default=40)
+    parser.add_argument("--yosys-bin", type=str, default="yosys")
+    parser.add_argument("--yosys-target-logic-levels", type=int, default=35)
+    parser.add_argument(
+        "--policy-mode",
+        type=str,
+        default="single",
+        choices=["single", "multi_agent", "hdlforge_baseline"],
+    )
     parser.add_argument("--input", type=str, default="")
     return parser
 
@@ -54,6 +66,13 @@ def main() -> None:
         rtl_timer_timing_model=args.rtl_timer_timing_model,
         rtl_timer_area_model=args.rtl_timer_area_model,
         rtl_timer_power_model=args.rtl_timer_power_model,
+        enable_yosys_calibration=args.enable_yosys_calibration,
+        yosys_sample_every=args.yosys_sample_every,
+        yosys_max_samples=args.yosys_max_samples,
+        yosys_bin=args.yosys_bin,
+        yosys_target_logic_levels=args.yosys_target_logic_levels,
+        policy_mode=args.policy_mode,
+        random_seed=args.seed,
     )
     engine = MasterRTLEngine(config=config)
     result = engine.optimize(verilog_code)

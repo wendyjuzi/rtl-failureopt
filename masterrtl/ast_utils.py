@@ -21,11 +21,24 @@ class ASTFindings:
 class PyverilogASTAnalyzer:
     def __init__(self) -> None:
         self._parser_module = None
+        self._verilog_parser = None
         self._parser_error: str | None = None
+        self._parser_outputdir = os.path.join(
+            os.getcwd(),
+            ".masterrtl",
+            "pyverilog_cache",
+        )
         try:
             from pyverilog.vparser import parser as pyverilog_parser  # type: ignore
 
             self._parser_module = pyverilog_parser
+            os.makedirs(self._parser_outputdir, exist_ok=True)
+            if hasattr(pyverilog_parser, "VerilogParser"):
+                # Reuse one parser instance to avoid rebuilding LALR tables per call.
+                self._verilog_parser = pyverilog_parser.VerilogParser(
+                    outputdir=self._parser_outputdir,
+                    debug=False,
+                )
         except Exception as exc:
             self._parser_error = str(exc)
 
@@ -53,20 +66,24 @@ class PyverilogASTAnalyzer:
         parser_mod = self._parser_module
         if parser_mod is None:
             return None
-        try:
-            if hasattr(parser_mod, "VerilogParser"):
-                parser = parser_mod.VerilogParser()
-                root = parser.parse(verilog_code)
+        if self._verilog_parser is not None:
+            try:
+                root = self._verilog_parser.parse(verilog_code)
                 return root, None
-        except Exception:
-            pass
+            except Exception as exc:
+                # Fast-fail on malformed candidates; avoid costly fallback parser rebuild.
+                return None, str(exc)
 
         try:
             with NamedTemporaryFile("w", suffix=".v", encoding="utf-8", delete=False) as tmp:
                 tmp.write(verilog_code)
                 tmp.flush()
                 temp_path = tmp.name
-            root, _ = parser_mod.parse([temp_path])
+            root, _ = parser_mod.parse(
+                [temp_path],
+                outputdir=self._parser_outputdir,
+                debug=False,
+            )
             try:
                 os.unlink(temp_path)
             except OSError:

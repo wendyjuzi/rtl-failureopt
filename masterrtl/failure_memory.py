@@ -10,6 +10,56 @@ from .ast_utils import ASTFindings, PyverilogASTAnalyzer
 from .types import SOGFeatures
 
 
+def has_incomplete_if_without_else(verilog_code: str) -> bool:
+    """
+    Lightweight fallback checker for missing-else branches when AST is unavailable.
+    It tracks begin/end and else pairing for if-statements.
+    """
+    token_re = re.compile(r"\bif\b|\belse\b|\bbegin\b|\bend\b|;")
+    stack: list[str] = []
+
+    for m in token_re.finditer(verilog_code):
+        tok = m.group(0)
+        if tok == "if":
+            stack.append("wait_if")
+            continue
+
+        if tok == "begin":
+            if stack and stack[-1] == "wait_if":
+                stack[-1] = "if_block"
+            else:
+                stack.append("block")
+            continue
+
+        if tok == ";":
+            if stack and stack[-1] == "wait_if":
+                # Single-statement if is closed; it may still need an else.
+                stack[-1] = "closed_if"
+            continue
+
+        if tok == "end":
+            if not stack:
+                continue
+            top = stack.pop()
+            if top == "if_block":
+                stack.append("closed_if")
+            continue
+
+        if tok == "else":
+            # Attach else to nearest recently closed if marker.
+            for i in range(len(stack) - 1, -1, -1):
+                if stack[i] == "closed_if":
+                    stack.pop(i)
+                    break
+            continue
+
+    # Unmatched if states indicate missing else.
+    for item in stack:
+        if item in {"wait_if", "if_block", "closed_if"}:
+            return True
+    return False
+
+
 @dataclass
 class FailureMemory:
     storage_path: Path
@@ -104,7 +154,7 @@ class FailureMemory:
             assigns = re.findall(r"assign\s+([a-zA-Z_]\w*)\s*=", code)
             return len(assigns) != len(set(assigns))
         if pattern == "incomplete_if_without_else":
-            return bool(re.search(r"if\s*\([^)]*\)\s*begin[\s\S]*?end(?!\s*else)", code))
+            return has_incomplete_if_without_else(code)
         return False
 
 
@@ -130,7 +180,7 @@ class FailurePatternExtractor:
             assigns = re.findall(r"assign\s+([a-zA-Z_]\w*)\s*=", verilog_code)
             if len(assigns) != len(set(assigns)):
                 patterns.append("multiple_drivers_same_signal")
-            if re.search(r"if\s*\([^)]*\)\s*begin[\s\S]*?end(?!\s*else)", verilog_code):
+            if has_incomplete_if_without_else(verilog_code):
                 patterns.append("incomplete_if_without_else")
             if len(re.findall(r"\bif\b", verilog_code)) >= 4 and len(re.findall(r"\*", verilog_code)) >= 1:
                 patterns.append("deep_control_datapath_chain")

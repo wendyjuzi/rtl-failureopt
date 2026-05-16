@@ -6,10 +6,11 @@ from pathlib import Path
 
 from .failure_memory import FailureMemory, FailurePatternExtractor
 from .mcts import MCTSConfig, MCTSOptimizer
-from .policy import LLMPolicyMock
+from .policy import LLMPolicyMock, MultiAgentPolicyMock
 from .sog import VerilogToSOG
 from .surrogate import PPASurrogateModel, RTLTimerBackendConfig, RTLTimerSurrogateAdapter
 from .types import Evaluation
+from .yosys_calibration import YosysCalibrationConfig, YosysCalibrator
 
 
 @dataclass
@@ -27,8 +28,14 @@ class EngineConfig:
     rtl_timer_timing_model: str = ""
     rtl_timer_area_model: str = ""
     rtl_timer_power_model: str = ""
+    enable_yosys_calibration: bool = False
+    yosys_sample_every: int = 50
+    yosys_max_samples: int = 40
+    yosys_bin: str = "yosys"
+    yosys_target_logic_levels: int = 35
     memory_path: str = ".masterrtl/failure_memory.json"
     random_seed: int = 42
+    policy_mode: str = "single"
 
 
 @dataclass(frozen=True)
@@ -55,9 +62,22 @@ class MasterRTLEngine:
             )
         else:
             self.surrogate = PPASurrogateModel()
-        self.policy = LLMPolicyMock(seed=self.config.random_seed)
+        if self.config.policy_mode in {"multi_agent", "hdlforge_baseline"}:
+            self.policy = MultiAgentPolicyMock(seed=self.config.random_seed)
+        else:
+            self.policy = LLMPolicyMock(seed=self.config.random_seed)
         self.pattern_extractor = FailurePatternExtractor()
         self.failure_memory = FailureMemory(Path(self.config.memory_path))
+        self.yosys_calibrator = YosysCalibrator(
+            YosysCalibrationConfig(
+                enabled=self.config.enable_yosys_calibration,
+                sample_every=self.config.yosys_sample_every,
+                max_samples=self.config.yosys_max_samples,
+                yosys_bin=self.config.yosys_bin,
+                target_logic_levels=self.config.yosys_target_logic_levels,
+            )
+        )
+        self._eval_counter = 0
 
     def optimize(self, initial_verilog: str) -> OptimizationResult:
         mcts_config = MCTSConfig(
@@ -82,6 +102,7 @@ class MasterRTLEngine:
         )
 
     def evaluate(self, verilog_code: str) -> Evaluation:
+        self._eval_counter += 1
         ast_findings = self.failure_memory.analyze(verilog_code)
         if self.failure_memory.should_prune(verilog_code, ast_findings):
             sog = self.compiler.compile(verilog_code)
@@ -100,7 +121,10 @@ class MasterRTLEngine:
 
         compile_ok = self._quick_compile_check(verilog_code)
         sog = self.compiler.compile(verilog_code)
-        pred = self.surrogate.predict(sog.features)
+        pred_raw = self.surrogate.predict(sog.features)
+        pred, calibration_info = self.yosys_calibrator.maybe_calibrate(
+            verilog_code, pred_raw, self._eval_counter
+        )
         semantic_penalty = (
             self.failure_memory.semantic_penalty(verilog_code, sog.features, ast_findings)
             if self.config.enable_semantic_penalty
@@ -129,9 +153,14 @@ class MasterRTLEngine:
                 "wns": pred.wns,
                 "area": pred.area,
                 "power": pred.power,
+                "raw_wns": pred_raw.wns,
+                "raw_area": pred_raw.area,
+                "raw_power": pred_raw.power,
                 "semantic_penalty": semantic_penalty,
                 "timing_violation": 1.0 if timing_violation else 0.0,
                 "ast_parse_ok": 1.0 if ast_findings.parse_ok else 0.0,
+                "eval_counter": float(self._eval_counter),
+                **calibration_info,
             },
         )
 

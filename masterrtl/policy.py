@@ -3,15 +3,28 @@ from __future__ import annotations
 import random
 import re
 from dataclasses import dataclass
-from typing import Iterable, List
+from typing import Callable, Iterable, List
 
 from .ast_utils import ASTFindings, PyverilogASTAnalyzer
+from .failure_memory import has_incomplete_if_without_else
 
 
 @dataclass(frozen=True)
 class CandidateAction:
     name: str
     transformed_code: str
+
+
+@dataclass(frozen=True)
+class HDLForgeDiagnostics:
+    s_comp: float
+    s_lint: float
+    s_smoke: float
+    s_trace: float
+    s_budget: float
+    z_score: float
+    attempts_used: int
+    should_escalate: bool
 
 
 class LLMPolicyMock:
@@ -204,6 +217,375 @@ class LLMPolicyMock:
             lines.insert(idx + 1, f"{indent}always @(posedge clk) pipeline_stage_r <= 32'b0;")
             return "\n".join(lines) + ("\n" if code.endswith("\n") else "")
         return self._insert_simple_pipeline(code)
+
+
+class MultiAgentPolicyMock(LLMPolicyMock):
+    """HDLFORGE-like two-stage baseline with adaptive escalation controller."""
+
+    def __init__(
+        self,
+        seed: int = 7,
+        *,
+        stage_a_plans: int = 3,
+        stage_a_candidates_per_plan: int = 4,
+        stage_a_attempt_cap: int = 5,
+        escalation_threshold: float = 0.5,
+        lint_warning_cap: int = 30,
+        smoke_window: int = 100,
+        trace_window: int = 64,
+    ) -> None:
+        super().__init__(seed=seed)
+        self.stage_a_plans = stage_a_plans
+        self.stage_a_candidates_per_plan = stage_a_candidates_per_plan
+        self.stage_a_attempt_cap = stage_a_attempt_cap
+        self.escalation_threshold = escalation_threshold
+        self.lint_warning_cap = max(1, lint_warning_cap)
+        self.smoke_window = max(1, smoke_window)
+        self.trace_window = max(1, trace_window)
+
+        # Z = w0 + sum(w_i * s_i), aligned with HDLFORGE Section 2.4.
+        self._z_weights = (-0.20, 0.42, 0.18, 0.18, 0.16, 0.16)
+
+        self._attempts_by_task: dict[str, int] = {}
+        self._micro_tests_by_task: dict[str, set[str]] = {}
+        self._last_failure_sig_by_task: dict[str, tuple[str, int]] = {}
+        self._last_diag_by_task: dict[str, HDLForgeDiagnostics] = {}
+
+    def propose(self, verilog_code: str, *, max_actions: int = 6) -> List[CandidateAction]:
+        findings = self.ast_analyzer.analyze(verilog_code)
+        task_key = self._task_key(verilog_code)
+        attempts = self._attempts_by_task.get(task_key, 0) + 1
+        self._attempts_by_task[task_key] = attempts
+
+        safe_candidate = self._safe_repair_candidate(verilog_code, findings)
+        stage_a = self._stage_a_generate_candidates(verilog_code, findings)
+        if safe_candidate.transformed_code != verilog_code:
+            stage_a.insert(0, safe_candidate)
+        if not stage_a:
+            stage_a = [
+                CandidateAction(
+                    name=f"stage_a.explorer.{a.name}",
+                    transformed_code=a.transformed_code,
+                )
+                for a in super().propose(
+                    verilog_code, max_actions=max(2, self.stage_a_candidates_per_plan)
+                )
+            ]
+
+        ranked_a = self._judge_rank(stage_a, task_key=task_key, attempts_used=attempts)
+        selected = ranked_a[: max(1, min(max_actions, self.stage_a_candidates_per_plan))]
+
+        best_diag = (
+            self._compute_diagnostics(
+                selected[0].transformed_code, task_key=task_key, attempts_used=attempts
+            )
+            if selected
+            else self._compute_diagnostics(verilog_code, task_key=task_key, attempts_used=attempts)
+        )
+        self._last_diag_by_task[task_key] = best_diag
+
+        out: list[CandidateAction] = list(selected)
+        if best_diag.should_escalate:
+            stage_b = self._stage_b_generate_candidate(verilog_code, findings, task_key)
+            if stage_b.transformed_code != verilog_code:
+                out.insert(0, stage_b)
+
+        return unique_actions(out)[:max_actions]
+
+    def repair_from_patterns(
+        self,
+        verilog_code: str,
+        patterns: set[str],
+        *,
+        max_actions: int = 3,
+    ) -> List[CandidateAction]:
+        task_key = self._task_key(verilog_code)
+        micro_pool = self._micro_tests_by_task.setdefault(task_key, set())
+        micro_pool.update(p for p in patterns if p)
+
+        findings = self.ast_analyzer.analyze(verilog_code)
+        repaired: list[CandidateAction] = []
+
+        if "blocking_assignment_in_clocked" in patterns:
+            code = self._fix_blocking_assignments_with_ast(verilog_code, findings)
+            if code != verilog_code:
+                repaired.append(CandidateAction("repair_agent.blocking_assignment", code))
+                verilog_code = code
+                findings = self.ast_analyzer.analyze(verilog_code)
+        if "incomplete_if_without_else" in patterns:
+            code = self._fix_incomplete_if_with_ast(verilog_code, findings)
+            if code != verilog_code:
+                repaired.append(CandidateAction("repair_agent.incomplete_if_else", code))
+                verilog_code = code
+                findings = self.ast_analyzer.analyze(verilog_code)
+        if "multiple_drivers_same_signal" in patterns:
+            code = self._remove_duplicate_drivers_with_ast(verilog_code, findings)
+            if code != verilog_code:
+                repaired.append(CandidateAction("repair_agent.duplicate_drivers", code))
+                verilog_code = code
+                findings = self.ast_analyzer.analyze(verilog_code)
+        if "deep_control_datapath_chain" in patterns or "generic_bad_ppa" in patterns:
+            code = self._insert_simple_pipeline_near_hotspot(verilog_code, findings)
+            if code != verilog_code:
+                repaired.append(CandidateAction("timing_agent.pipeline_stage", code))
+        attempts = self._attempts_by_task.get(task_key, 1)
+        ranked = self._judge_rank(repaired, task_key=task_key, attempts_used=attempts)
+        return ranked[:max_actions]
+
+    def _safe_repair_candidate(self, verilog_code: str, findings: ASTFindings) -> CandidateAction:
+        candidate = self._apply_bundle(
+            verilog_code,
+            findings,
+            ["fix_blocking", "complete_if_else", "drop_duplicate_drivers"],
+        )
+        return CandidateAction("stage_a.safe_repair", candidate)
+
+    def _stage_a_generate_candidates(
+        self, verilog_code: str, findings: ASTFindings
+    ) -> list[CandidateAction]:
+        plans = self._planner_make_plans(findings)[: self.stage_a_plans]
+        out: list[CandidateAction] = []
+        for plan_name, bundles in plans:
+            for idx, bundle in enumerate(bundles[: self.stage_a_candidates_per_plan]):
+                candidate = self._apply_bundle(verilog_code, findings, bundle)
+                if candidate != verilog_code:
+                    out.append(
+                        CandidateAction(
+                            name=f"stage_a.{plan_name}.{idx + 1}",
+                            transformed_code=candidate,
+                        )
+                    )
+        return out
+
+    def _stage_b_generate_candidate(
+        self,
+        verilog_code: str,
+        findings: ASTFindings,
+        task_key: str,
+    ) -> CandidateAction:
+        # Stage B emulates a stronger model by applying multi-step targeted repair.
+        micro_tests = self._micro_tests_by_task.get(task_key, set())
+        chain: list[str] = [
+            "fix_blocking",
+            "complete_if_else",
+            "drop_duplicate_drivers",
+            "insert_pipeline",
+            "flatten_if",
+            "remove_redundant_wire",
+        ]
+        if "generic_bad_ppa" in micro_tests:
+            chain.insert(0, "insert_pipeline")
+        candidate = self._apply_bundle(verilog_code, findings, chain)
+        if candidate == verilog_code:
+            candidate = self._apply_bundle(
+                verilog_code, findings, ["replace_case_if", "introduce_temp_signal"]
+            )
+        return CandidateAction("stage_b.escalated_specialist", candidate)
+
+    def _planner_make_plans(self, findings: ASTFindings) -> list[tuple[str, list[list[str]]]]:
+        repair_bundle = ["fix_blocking", "complete_if_else", "drop_duplicate_drivers"]
+        timing_bundle = ["insert_pipeline", "flatten_if"]
+        cleanup_bundle = ["remove_redundant_wire", "replace_case_if", "introduce_temp_signal"]
+
+        if "deep_control_datapath_chain" in findings.patterns:
+            timing_bundle = ["insert_pipeline", "insert_pipeline", "flatten_if"]
+        if "multiple_drivers_same_signal" in findings.patterns:
+            repair_bundle.insert(0, "drop_duplicate_drivers")
+        if "blocking_assignment_in_clocked" in findings.patterns:
+            repair_bundle.insert(0, "fix_blocking")
+
+        plans = [
+            ("plan_safety", [repair_bundle, cleanup_bundle, timing_bundle, ["fix_blocking", "flatten_if"]]),
+            ("plan_timing", [timing_bundle, repair_bundle, ["insert_pipeline", "remove_redundant_wire"], cleanup_bundle]),
+            ("plan_cleanup", [cleanup_bundle, repair_bundle, ["remove_redundant_wire", "fix_blocking"], timing_bundle]),
+        ]
+        return plans
+
+    def _apply_bundle(self, code: str, findings: ASTFindings, bundle: list[str]) -> str:
+        cur = code
+        op_map: dict[str, Callable[[str], str]] = {
+            "fix_blocking": lambda c: self._fix_blocking_assignments_with_ast(c, findings),
+            "complete_if_else": lambda c: self._fix_incomplete_if_with_ast(c, findings),
+            "drop_duplicate_drivers": lambda c: self._remove_duplicate_drivers_with_ast(c, findings),
+            "insert_pipeline": lambda c: self._insert_simple_pipeline_near_hotspot(c, findings),
+            "flatten_if": self._flatten_nested_if,
+            "remove_redundant_wire": self._remove_redundant_wire,
+            "replace_case_if": self._replace_case_with_if,
+            "introduce_temp_signal": self._introduce_temp_signal,
+        }
+        for op in bundle:
+            fn = op_map.get(op)
+            if fn is None:
+                continue
+            cur = fn(cur)
+        return cur
+
+    def _judge_rank(
+        self,
+        candidates: list[CandidateAction],
+        *,
+        task_key: str,
+        attempts_used: int,
+    ) -> list[CandidateAction]:
+        if not candidates:
+            return []
+
+        def score(action: CandidateAction) -> float:
+            diag = self._compute_diagnostics(
+                action.transformed_code,
+                task_key=task_key,
+                attempts_used=attempts_used,
+                update_trace=False,
+            )
+            noise = self._rng.random() * 0.02
+            return diag.z_score + noise
+
+        return sorted(candidates, key=score, reverse=True)
+
+    def _compute_diagnostics(
+        self,
+        candidate_code: str,
+        *,
+        task_key: str,
+        attempts_used: int,
+        update_trace: bool = True,
+    ) -> HDLForgeDiagnostics:
+        findings = self.ast_analyzer.analyze(candidate_code)
+        s_comp = 1.0 if self._quick_static_sanity(candidate_code) else 0.0
+
+        lint_warnings = self._estimate_lint_warnings(candidate_code, findings)
+        s_lint = 1.0 - min(lint_warnings, self.lint_warning_cap) / self.lint_warning_cap
+
+        s_smoke = self._estimate_smoke_score(
+            candidate_code,
+            findings,
+            task_key=task_key,
+            compile_ok=(s_comp > 0.5),
+        )
+
+        signature = self._failure_signature(candidate_code, findings)
+        s_trace = self._trace_stability_score(task_key, signature)
+        if update_trace and signature:
+            self._last_failure_sig_by_task[task_key] = signature
+
+        s_budget = max(0.0, 1.0 - attempts_used / max(1, self.stage_a_attempt_cap))
+
+        w0, w_comp, w_lint, w_smoke, w_trace, w_budget = self._z_weights
+        z = (
+            w0
+            + w_comp * s_comp
+            + w_lint * s_lint
+            + w_smoke * s_smoke
+            + w_trace * s_trace
+            + w_budget * s_budget
+        )
+        escalate = (z < self.escalation_threshold) or (attempts_used >= self.stage_a_attempt_cap)
+
+        return HDLForgeDiagnostics(
+            s_comp=s_comp,
+            s_lint=s_lint,
+            s_smoke=s_smoke,
+            s_trace=s_trace,
+            s_budget=s_budget,
+            z_score=z,
+            attempts_used=attempts_used,
+            should_escalate=escalate,
+        )
+
+    def _estimate_lint_warnings(self, code: str, findings: ASTFindings) -> int:
+        warnings = 0
+        if findings.parse_ok:
+            warnings += len(findings.patterns) * 2
+        if re.search(r"always\s*@\s*\(posedge[^)]*\)[\s\S]*?(?<!<)=", code):
+            warnings += 6
+        if has_incomplete_if_without_else(code):
+            warnings += 3
+        if re.search(r"\bcase\s*\(", code):
+            warnings += 1
+        return warnings
+
+    def _estimate_smoke_score(
+        self,
+        code: str,
+        findings: ASTFindings,
+        *,
+        task_key: str,
+        compile_ok: bool,
+    ) -> float:
+        if not compile_ok:
+            return 0.0
+        micro_tests = self._micro_tests_by_task.setdefault(task_key, set())
+        if not micro_tests:
+            # U0: tiny default smoke checker proxy.
+            return 0.55 if "assign" in code else 0.50
+        fail = 0
+        for p in micro_tests:
+            if p == "blocking_assignment_in_clocked" and "blocking_assignment_in_clocked" in findings.patterns:
+                fail += 1
+            elif p == "multiple_drivers_same_signal" and "multiple_drivers_same_signal" in findings.patterns:
+                fail += 1
+            elif p == "incomplete_if_without_else" and "incomplete_if_without_else" in findings.patterns:
+                fail += 1
+            elif p == "deep_control_datapath_chain" and "deep_control_datapath_chain" in findings.patterns:
+                fail += 1
+        return max(0.0, 1.0 - fail / max(1, len(micro_tests)))
+
+    def _trace_stability_score(
+        self, task_key: str, signature: tuple[str, int] | None
+    ) -> float:
+        prev = self._last_failure_sig_by_task.get(task_key)
+        if signature is None and prev is None:
+            return 0.5
+        if signature is None or prev is None:
+            return 0.5
+        same_signal = 1.0 if signature[0] == prev[0] else 0.0
+        dt = abs(signature[1] - prev[1])
+        near_time = 1.0 - min(dt, self.trace_window) / self.trace_window
+        return 0.5 * same_signal + 0.5 * near_time
+
+    @staticmethod
+    def _failure_signature(
+        code: str, findings: ASTFindings
+    ) -> tuple[str, int] | None:
+        if findings.blocking_assignment_linenos:
+            return ("blocking", findings.blocking_assignment_linenos[0])
+        if findings.incomplete_if_linenos:
+            return ("if_else", findings.incomplete_if_linenos[0])
+        if findings.duplicate_driver_linenos:
+            return ("drivers", findings.duplicate_driver_linenos[0])
+        if findings.deep_path_linenos:
+            return ("deep_path", findings.deep_path_linenos[0])
+        # fallback: coarse parse-based signature
+        if not findings.parse_ok:
+            return ("parse", len(code.splitlines()))
+        return None
+
+    @staticmethod
+    def _task_key(verilog_code: str) -> str:
+        m = re.search(r"module\s+([a-zA-Z_]\w*)\s*\((.*?)\)\s*;", verilog_code, re.DOTALL)
+        if not m:
+            return verilog_code[:120]
+        mod = m.group(1)
+        ports = re.sub(r"\s+", " ", m.group(2)).strip()
+        return f"{mod}:{ports}"
+
+    @staticmethod
+    def _quick_static_sanity(verilog_code: str) -> bool:
+        if "module" not in verilog_code or "endmodule" not in verilog_code:
+            return False
+        begin_count = len(re.findall(r"\bbegin\b", verilog_code))
+        end_count = len(re.findall(r"\bend\b", verilog_code))
+        if begin_count != end_count:
+            return False
+        stack = 0
+        for ch in verilog_code:
+            if ch == "(":
+                stack += 1
+            elif ch == ")":
+                stack -= 1
+                if stack < 0:
+                    return False
+        return stack == 0
 
 
 def unique_actions(actions: Iterable[CandidateAction]) -> List[CandidateAction]:
