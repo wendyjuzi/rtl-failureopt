@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,18 +13,29 @@ from .surrogate import PPASurrogateModel, RTLTimerBackendConfig, RTLTimerSurroga
 from .types import Evaluation
 from .yosys_calibration import YosysCalibrationConfig, YosysCalibrator
 
+RE_LINE_COMMENT = re.compile(r"//.*?$", flags=re.MULTILINE)
+RE_BLOCK_COMMENT = re.compile(r"/\*[\s\S]*?\*/")
+RE_BEGIN = re.compile(r"\bbegin\b")
+RE_END = re.compile(r"\bend\b")
+RE_BAD_CONT_ASSIGN_NB = re.compile(r"^\s*assign\b[^;\n]*<=.*?;", flags=re.MULTILINE)
+RE_PREPROC = re.compile(r"^\s*`(ifdef|ifndef|elsif|else|endif)\b", flags=re.MULTILINE)
+
 
 @dataclass
 class EngineConfig:
     iterations: int = 120
     rollout_depth: int = 3
+    mcts_exploration: float = 1.2
+    mcts_rollout_policy: str = "greedy"
+    mcts_rollout_branching: int = 3
     w_wns: float = 3.0
     w_area: float = 0.03
     w_power: float = 0.2
     invalid_penalty: float = 2.0
     bad_ppa_threshold: float = -0.6
     timing_violation_threshold: float = -0.15
-    enable_semantic_penalty: bool = True
+    enable_semantic_penalty: bool = False
+    semantic_penalty_scale: float = 0.0
     surrogate_backend: str = "heuristic"
     rtl_timer_timing_model: str = ""
     rtl_timer_area_model: str = ""
@@ -45,6 +57,10 @@ class OptimizationResult:
     best_action: str
     explored_nodes: int
     stored_fail_patterns: list[str]
+    best_valid: bool = False
+    best_wns: float = math.nan
+    best_area: float = math.nan
+    best_power: float = math.nan
 
 
 class MasterRTLEngine:
@@ -80,26 +96,49 @@ class MasterRTLEngine:
         self._eval_counter = 0
 
     def optimize(self, initial_verilog: str) -> OptimizationResult:
-        mcts_config = MCTSConfig(
-            iterations=self.config.iterations,
-            rollout_depth=self.config.rollout_depth,
-            seed=self.config.random_seed,
-        )
-        optimizer = MCTSOptimizer(
-            config=mcts_config,
-            evaluate=self.evaluate,
-            policy=self.policy,
-            global_failure_patterns=set(self.failure_memory.patterns),
-        )
-        root = optimizer.search(initial_verilog)
-        best = optimizer.best_leaf(root)
-        return OptimizationResult(
-            best_code=best.code,
-            best_reward=best.evaluation.reward if best.evaluation else float("-inf"),
-            best_action=best.action_name,
-            explored_nodes=self._count_nodes(root),
-            stored_fail_patterns=sorted(self.failure_memory.patterns),
-        )
+        try:
+            mcts_config = MCTSConfig(
+                iterations=self.config.iterations,
+                rollout_depth=self.config.rollout_depth,
+                exploration=self.config.mcts_exploration,
+                rollout_policy=self.config.mcts_rollout_policy,
+                rollout_branching=self.config.mcts_rollout_branching,
+                seed=self.config.random_seed,
+            )
+            optimizer = MCTSOptimizer(
+                config=mcts_config,
+                evaluate=self.evaluate,
+                policy=self.policy,
+                global_failure_patterns=set(self.failure_memory.patterns),
+            )
+            root = optimizer.search(initial_verilog)
+            best = optimizer.best_leaf(root)
+            return OptimizationResult(
+                best_code=best.code,
+                best_reward=best.evaluation.reward if best.evaluation else float("-inf"),
+                best_action=best.action_name,
+                explored_nodes=self._count_nodes(root),
+                stored_fail_patterns=sorted(self.failure_memory.patterns),
+                best_valid=(best.evaluation.valid if best.evaluation else False),
+                best_wns=(
+                    best.evaluation.diagnostics.get("wns", math.nan)
+                    if best.evaluation
+                    else math.nan
+                ),
+                best_area=(
+                    best.evaluation.diagnostics.get("area", math.nan)
+                    if best.evaluation
+                    else math.nan
+                ),
+                best_power=(
+                    best.evaluation.diagnostics.get("power", math.nan)
+                    if best.evaluation
+                    else math.nan
+                ),
+            )
+        finally:
+            # Batch-persist failure memory once per optimization run.
+            self.failure_memory.save()
 
     def evaluate(self, verilog_code: str) -> Evaluation:
         self._eval_counter += 1
@@ -116,6 +155,12 @@ class MasterRTLEngine:
                 diagnostics={
                     "pruned": 1.0,
                     "ast_parse_ok": 1.0 if ast_findings.parse_ok else 0.0,
+                    "wns": prediction.wns,
+                    "area": prediction.area,
+                    "power": prediction.power,
+                    "raw_wns": prediction.wns,
+                    "raw_area": prediction.area,
+                    "raw_power": prediction.power,
                 },
             )
 
@@ -125,11 +170,8 @@ class MasterRTLEngine:
         pred, calibration_info = self.yosys_calibrator.maybe_calibrate(
             verilog_code, pred_raw, self._eval_counter
         )
-        semantic_penalty = (
-            self.failure_memory.semantic_penalty(verilog_code, sog.features, ast_findings)
-            if self.config.enable_semantic_penalty
-            else 0.0
-        )
+        semantic_penalty_raw = 0.0
+        semantic_penalty = 0.0
         reward = self._calc_reward(pred.wns, pred.area, pred.power, compile_ok) - semantic_penalty
         bad_ppa = reward < self.config.bad_ppa_threshold
         timing_violation = pred.wns < self.config.timing_violation_threshold
@@ -157,6 +199,7 @@ class MasterRTLEngine:
                 "raw_area": pred_raw.area,
                 "raw_power": pred_raw.power,
                 "semantic_penalty": semantic_penalty,
+                "semantic_penalty_raw": semantic_penalty_raw,
                 "timing_violation": 1.0 if timing_violation else 0.0,
                 "ast_parse_ok": 1.0 if ast_findings.parse_ok else 0.0,
                 "eval_counter": float(self._eval_counter),
@@ -176,8 +219,12 @@ class MasterRTLEngine:
 
     @staticmethod
     def _quick_compile_check(verilog_code: str) -> bool:
+        verilog_code = RE_BLOCK_COMMENT.sub("", verilog_code)
+        verilog_code = RE_LINE_COMMENT.sub("", verilog_code)
         required_tokens = ["module", "endmodule"]
         if not all(tok in verilog_code for tok in required_tokens):
+            return False
+        if RE_BAD_CONT_ASSIGN_NB.search(verilog_code):
             return False
         stack = 0
         for ch in verilog_code:
@@ -189,9 +236,21 @@ class MasterRTLEngine:
                     return False
         if stack != 0:
             return False
-        begin_count = len(re.findall(r"\bbegin\b", verilog_code))
-        end_count = len(re.findall(r"\bend\b", verilog_code))
+        begin_count = len(RE_BEGIN.findall(verilog_code))
+        end_count = len(RE_END.findall(verilog_code))
         if begin_count != end_count:
+            return False
+        # Preprocessor balance check: unmatched `ifdef/`ifndef often breaks real compilers.
+        pp_depth = 0
+        for m in RE_PREPROC.finditer(verilog_code):
+            key = m.group(1)
+            if key in {"ifdef", "ifndef"}:
+                pp_depth += 1
+            elif key == "endif":
+                pp_depth -= 1
+                if pp_depth < 0:
+                    return False
+        if pp_depth != 0:
             return False
         return True
 

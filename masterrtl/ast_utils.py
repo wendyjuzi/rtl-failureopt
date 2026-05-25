@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from tempfile import NamedTemporaryFile
 from typing import Dict, Iterable, List, Set
+
+RE_PREPROC_LINE = re.compile(r"^\s*`[^\n]*$", flags=re.MULTILINE)
+RE_TICK_IDENT = re.compile(r"`[A-Za-z_][A-Za-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,10 @@ class PyverilogASTAnalyzer:
             ".masterrtl",
             "pyverilog_cache",
         )
+        self._cache: Dict[str, ASTFindings] = {}
+        self._cache_max_entries = 256
+        self._parse_budget = max(0, int(os.environ.get("MASTERRTL_AST_PARSE_BUDGET", "12")))
+        self._parse_calls = 0
         try:
             from pyverilog.vparser import parser as pyverilog_parser  # type: ignore
 
@@ -47,55 +55,111 @@ class PyverilogASTAnalyzer:
         return self._parser_module is not None
 
     def analyze(self, verilog_code: str) -> ASTFindings:
+        cached = self._cache.get(verilog_code)
+        if cached is not None:
+            return cached
         if not self.available:
-            return ASTFindings(parse_ok=False, error=self._parser_error or "pyverilog not available")
+            findings = ASTFindings(parse_ok=False, error=self._parser_error or "pyverilog not available")
+            self._cache_put(verilog_code, findings)
+            return findings
+        if self._parse_calls >= self._parse_budget:
+            findings = ASTFindings(parse_ok=False, error="ast_parse_budget_exhausted")
+            self._cache_put(verilog_code, findings)
+            return findings
+        self._parse_calls += 1
 
         parsed = self._parse_code(verilog_code)
         if parsed is None:
-            return ASTFindings(parse_ok=False, error="pyverilog parse failed")
+            findings = ASTFindings(parse_ok=False, error="pyverilog parse failed")
+            self._cache_put(verilog_code, findings)
+            return findings
 
         (
             root,
             parse_error,
         ) = parsed
         if root is None:
-            return ASTFindings(parse_ok=False, error=parse_error)
-        return self._extract_findings(root)
+            findings = ASTFindings(parse_ok=False, error=parse_error)
+            self._cache_put(verilog_code, findings)
+            return findings
+        findings = self._extract_findings(root)
+        self._cache_put(verilog_code, findings)
+        return findings
+
+    def _cache_put(self, key: str, value: ASTFindings) -> None:
+        if len(self._cache) >= self._cache_max_entries:
+            self._cache.clear()
+        self._cache[key] = value
 
     def _parse_code(self, verilog_code: str):
         parser_mod = self._parser_module
         if parser_mod is None:
             return None
+        candidates = [verilog_code]
+        sanitized = self._sanitize_for_parse(verilog_code)
+        if sanitized != verilog_code:
+            candidates.append(sanitized)
         if self._verilog_parser is not None:
-            try:
-                root = self._verilog_parser.parse(verilog_code)
+            errors: list[str] = []
+            for candidate in candidates:
+                try:
+                    root = self._verilog_parser.parse(candidate)
+                    return root, None
+                except Exception as exc:
+                    errors.append(str(exc))
+            for candidate in candidates:
+                root, err = self._parse_via_tempfile(candidate, parser_mod)
+                if root is not None:
+                    return root, None
+                if err:
+                    errors.append(err)
+            return None, errors[-1] if errors else "pyverilog parse failed"
+        for candidate in candidates:
+            root, err = self._parse_via_tempfile(candidate, parser_mod)
+            if root is not None:
                 return root, None
-            except Exception as exc:
-                # Fast-fail on malformed candidates; avoid costly fallback parser rebuild.
-                return None, str(exc)
+            if err:
+                continue
+        return None, "pyverilog parse failed"
 
+    def _parse_via_tempfile(self, verilog_code: str, parser_mod):
+        temp_path = ""
         try:
-            with NamedTemporaryFile("w", suffix=".v", encoding="utf-8", delete=False) as tmp:
-                tmp.write(verilog_code)
-                tmp.flush()
-                temp_path = tmp.name
+            temp_path = self._write_temp_verilog(verilog_code)
             root, _ = parser_mod.parse(
                 [temp_path],
                 outputdir=self._parser_outputdir,
                 debug=False,
             )
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
             return root, None
         except Exception as exc:
-            try:
-                if "temp_path" in locals():
-                    os.unlink(temp_path)
-            except OSError:
-                pass
             return None, str(exc)
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _sanitize_for_parse(verilog_code: str) -> str:
+        # OpenCores RTL often carries `include/`ifdef lines that are unresolved
+        # in standalone parsing. Replace those lines with blank lines so line
+        # numbers remain aligned to the original source.
+        sanitized = RE_PREPROC_LINE.sub(
+            lambda m: "\n" * m.group(0).count("\n"),
+            verilog_code,
+        )
+        # Replace unresolved macro identifiers with constants for AST recovery.
+        sanitized = RE_TICK_IDENT.sub("0", sanitized)
+        return sanitized
+
+    @staticmethod
+    def _write_temp_verilog(verilog_code: str) -> str:
+        with NamedTemporaryFile("w", suffix=".v", encoding="utf-8", delete=False) as tmp:
+            tmp.write(verilog_code)
+            tmp.flush()
+            return tmp.name
 
     def _extract_findings(self, root) -> ASTFindings:
         blocking_lines: list[int] = []
@@ -131,7 +195,7 @@ class PyverilogASTAnalyzer:
                 blocking_lines.append(lineno)
 
             if node_name == "Assign":
-                targets = self._extract_identifiers(getattr(node, "left", None))
+                targets = self._extract_assign_targets(getattr(node, "left", None))
                 if lineno > 0:
                     for target in targets:
                         assign_target_lines.setdefault(target, []).append(lineno)
@@ -196,20 +260,66 @@ class PyverilogASTAnalyzer:
                 return True
         return False
 
-    def _extract_identifiers(self, node) -> list[str]:
+    def _extract_assign_targets(self, node) -> list[str]:
         if node is None:
             return []
-        names: list[str] = []
+        targets: list[str] = []
 
-        def walk_ident(cur) -> None:
+        def walk(cur) -> None:
             if cur is None:
                 return
-            if cur.__class__.__name__ == "Identifier":
+            cls = cur.__class__.__name__
+            if cls == "Identifier":
                 name = getattr(cur, "name", "")
                 if name:
-                    names.append(name)
+                    targets.append(name)
+                return
+            if cls == "Pointer":
+                bases = self._extract_assign_targets(getattr(cur, "var", None))
+                ptr = self._expr_to_key(getattr(cur, "ptr", None))
+                if bases:
+                    for b in bases:
+                        targets.append(f"{b}[{ptr}]")
+                    return
+            if cls == "Partselect":
+                bases = self._extract_assign_targets(getattr(cur, "var", None))
+                msb = self._expr_to_key(getattr(cur, "msb", None))
+                lsb = self._expr_to_key(getattr(cur, "lsb", None))
+                if bases:
+                    for b in bases:
+                        targets.append(f"{b}[{msb}:{lsb}]")
+                    return
             for child in self._children(cur):
-                walk_ident(child)
+                walk(child)
 
-        walk_ident(node)
-        return names
+        walk(node)
+        return targets
+
+    def _expr_to_key(self, node) -> str:
+        if node is None:
+            return "?"
+        cls = node.__class__.__name__
+        if cls == "IntConst":
+            return str(getattr(node, "value", "?"))
+        if cls == "Identifier":
+            return str(getattr(node, "name", "?"))
+        if cls == "Minus":
+            left = self._expr_to_key(getattr(node, "left", None))
+            right = self._expr_to_key(getattr(node, "right", None))
+            return f"{left}-{right}"
+        if cls == "Plus":
+            left = self._expr_to_key(getattr(node, "left", None))
+            right = self._expr_to_key(getattr(node, "right", None))
+            return f"{left}+{right}"
+        if cls == "Pointer":
+            var = self._expr_to_key(getattr(node, "var", None))
+            ptr = self._expr_to_key(getattr(node, "ptr", None))
+            return f"{var}[{ptr}]"
+        if cls == "Partselect":
+            var = self._expr_to_key(getattr(node, "var", None))
+            msb = self._expr_to_key(getattr(node, "msb", None))
+            lsb = self._expr_to_key(getattr(node, "lsb", None))
+            return f"{var}[{msb}:{lsb}]"
+        if hasattr(node, "value"):
+            return str(getattr(node, "value"))
+        return cls

@@ -9,16 +9,24 @@ from typing import Dict, Iterable, Set
 from .ast_utils import ASTFindings, PyverilogASTAnalyzer
 from .types import SOGFeatures
 
+RE_IF_TOKEN = re.compile(r"\bif\b|\belse\b|\bbegin\b|\bend\b|;")
+RE_BLOCKING_IN_CLOCKED = re.compile(
+    r"always\s*@\s*\(posedge[^)]*\)[\s\S]*?(?<!<)=",
+    flags=re.IGNORECASE,
+)
+RE_ASSIGN_TARGET = re.compile(r"assign\s+([a-zA-Z_]\w*)\s*=")
+RE_IF_KEYWORD = re.compile(r"\bif\b")
+RE_MUL = re.compile(r"\*")
+
 
 def has_incomplete_if_without_else(verilog_code: str) -> bool:
     """
     Lightweight fallback checker for missing-else branches when AST is unavailable.
     It tracks begin/end and else pairing for if-statements.
     """
-    token_re = re.compile(r"\bif\b|\belse\b|\bbegin\b|\bend\b|;")
     stack: list[str] = []
 
-    for m in token_re.finditer(verilog_code):
+    for m in RE_IF_TOKEN.finditer(verilog_code):
         tok = m.group(0)
         if tok == "if":
             stack.append("wait_if")
@@ -67,6 +75,7 @@ class FailureMemory:
     pattern_counts: Dict[str, int] = field(default_factory=dict)
     critical_path_signatures: Set[str] = field(default_factory=set)
     ast_analyzer: PyverilogASTAnalyzer = field(default_factory=PyverilogASTAnalyzer, repr=False)
+    _dirty: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,12 +88,16 @@ class FailureMemory:
             self.patterns = set(raw.get("patterns", []))
             self.pattern_counts = dict(raw.get("pattern_counts", {}))
             self.critical_path_signatures = set(raw.get("critical_path_signatures", []))
+            self._dirty = False
         except Exception:
             self.patterns = set()
             self.pattern_counts = {}
             self.critical_path_signatures = set()
+            self._dirty = False
 
     def save(self) -> None:
+        if not self._dirty:
+            return
         payload = {
             "patterns": sorted(self.patterns),
             "pattern_counts": self.pattern_counts,
@@ -93,24 +106,52 @@ class FailureMemory:
         self.storage_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        self._dirty = False
 
-    def add_patterns(self, patterns: Iterable[str]) -> None:
+    def add_patterns(self, patterns: Iterable[str], *, auto_save: bool = False) -> None:
+        changed = False
         for p in patterns:
             if p:
+                if p not in self.patterns:
+                    changed = True
                 self.patterns.add(p)
-                self.pattern_counts[p] = self.pattern_counts.get(p, 0) + 1
-        self.save()
+                old = self.pattern_counts.get(p, 0)
+                new = old + 1
+                if new != old:
+                    changed = True
+                self.pattern_counts[p] = new
+        if changed:
+            self._dirty = True
+        if auto_save:
+            self.save()
 
-    def add_critical_path_signature(self, features: SOGFeatures) -> None:
-        self.critical_path_signatures.add(self._feature_signature(features))
-        self.save()
+    def add_critical_path_signature(self, features: SOGFeatures, *, auto_save: bool = False) -> None:
+        signature = self._feature_signature(features)
+        if signature not in self.critical_path_signatures:
+            self.critical_path_signatures.add(signature)
+            self._dirty = True
+        if auto_save:
+            self.save()
 
     def analyze(self, verilog_code: str) -> ASTFindings:
         return self.ast_analyzer.analyze(verilog_code)
 
     def should_prune(self, verilog_code: str, ast_findings: ASTFindings | None = None) -> bool:
         findings = ast_findings or self.analyze(verilog_code)
-        return any(self._match_pattern(p, verilog_code, findings) for p in self.patterns)
+        if not findings.parse_ok:
+            return False
+        matched = [p for p in self.patterns if self._match_pattern(p, verilog_code, findings)]
+        if not matched:
+            return False
+        # Conservative pruning: avoid early lock-in on complex designs where
+        # broad patterns (e.g. deep datapaths) naturally remain present.
+        matched_set = set(matched)
+        hard_pair = {"multiple_drivers_same_signal", "blocking_assignment_in_clocked"}
+        if hard_pair.issubset(matched_set):
+            return True
+        if "incomplete_if_without_else" in matched_set and len(matched_set) >= 2:
+            return True
+        return len(matched_set) >= 3
 
     def semantic_penalty(
         self,
@@ -147,11 +188,9 @@ class FailureMemory:
             }:
                 return False
         if pattern == "blocking_assignment_in_clocked":
-            return bool(
-                re.search(r"always\s*@\s*\(posedge[^)]*\)[\s\S]*?(?<!<)=", code, re.IGNORECASE)
-            )
+            return bool(RE_BLOCKING_IN_CLOCKED.search(code))
         if pattern == "multiple_drivers_same_signal":
-            assigns = re.findall(r"assign\s+([a-zA-Z_]\w*)\s*=", code)
+            assigns = RE_ASSIGN_TARGET.findall(code)
             return len(assigns) != len(set(assigns))
         if pattern == "incomplete_if_without_else":
             return has_incomplete_if_without_else(code)
@@ -171,18 +210,14 @@ class FailurePatternExtractor:
         if ast_findings and ast_findings.parse_ok:
             patterns.extend(sorted(ast_findings.patterns))
         else:
-            if re.search(
-                r"always\s*@\s*\(posedge[^)]*\)[\s\S]*?(?<!<)=",
-                verilog_code,
-                flags=re.IGNORECASE,
-            ):
+            if RE_BLOCKING_IN_CLOCKED.search(verilog_code):
                 patterns.append("blocking_assignment_in_clocked")
-            assigns = re.findall(r"assign\s+([a-zA-Z_]\w*)\s*=", verilog_code)
+            assigns = RE_ASSIGN_TARGET.findall(verilog_code)
             if len(assigns) != len(set(assigns)):
                 patterns.append("multiple_drivers_same_signal")
             if has_incomplete_if_without_else(verilog_code):
                 patterns.append("incomplete_if_without_else")
-            if len(re.findall(r"\bif\b", verilog_code)) >= 4 and len(re.findall(r"\*", verilog_code)) >= 1:
+            if len(RE_IF_KEYWORD.findall(verilog_code)) >= 4 and len(RE_MUL.findall(verilog_code)) >= 1:
                 patterns.append("deep_control_datapath_chain")
         if not compile_ok:
             patterns.append("generic_compile_failure")

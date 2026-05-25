@@ -24,12 +24,6 @@ Optional:
 python -m masterrtl.cli --input your_design.v --timing-violation-threshold -0.12 --disable-semantic-penalty
 ```
 
-Use fixed random seed:
-
-```powershell
-python -m masterrtl.cli --policy-mode hdlforge_baseline --seed 7 --iterations 120 --rollout-depth 3
-```
-
 Use rtl-timer backend:
 
 ```powershell
@@ -46,24 +40,6 @@ Use HDLFORGE baseline policy mode:
 
 ```powershell
 python -m masterrtl.cli --policy-mode hdlforge_baseline --iterations 120 --rollout-depth 3
-```
-
-Run multi-seed sweep and auto summarize:
-
-```powershell
-python -m masterrtl.seed_sweep --policy-modes single,hdlforge_baseline --seed-start 1 --num-seeds 10 --iterations 120 --rollout-depth 3
-```
-
-Run multi-seed sweep and save CSV files:
-
-```powershell
-python -m masterrtl.seed_sweep --policy-modes single,hdlforge_baseline --seed-start 1 --num-seeds 10 --iterations 120 --rollout-depth 3 --output-csv .masterrtl/results/seed_sweep_runs.csv
-```
-
-Run budget sweep (multiple iterations) and save CSV + Markdown report:
-
-```powershell
-python -m masterrtl.seed_sweep --policy-modes single,hdlforge_baseline --seed-start 1 --num-seeds 10 --iterations-list 30,60,120,240 --rollout-depth 3 --output-csv .masterrtl/results/budget_sweep_runs.csv --output-report-md .masterrtl/results/budget_sweep_report.md
 ```
 
 ## Project structure
@@ -83,4 +59,3 @@ python -m masterrtl.seed_sweep --policy-modes single,hdlforge_baseline --seed-st
 - This is a research prototype, not a sign-off flow.
 - You can later replace the mock policy and surrogate with real models.
 
-# rtl-failureopt

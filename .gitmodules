@@ -1,0 +1,3 @@
+[submodule "external_baselines/AutoChip"]
+	path = external_baselines/AutoChip
+	url = https://github.com/shailja-thakur/AutoChip.git

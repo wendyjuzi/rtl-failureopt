@@ -25,10 +25,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MasterRTL prototype CLI")
     parser.add_argument("--iterations", type=int, default=120)
     parser.add_argument("--rollout-depth", type=int, default=3)
+    parser.add_argument("--mcts-exploration", type=float, default=1.2)
+    parser.add_argument(
+        "--mcts-rollout-policy",
+        type=str,
+        default="greedy",
+        choices=["greedy", "random"],
+    )
+    parser.add_argument("--mcts-rollout-branching", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--memory-path", type=str, default=".masterrtl/failure_memory.json")
     parser.add_argument("--timing-violation-threshold", type=float, default=-0.15)
-    parser.add_argument("--disable-semantic-penalty", action="store_true")
     parser.add_argument("--surrogate-backend", type=str, default="heuristic", choices=["heuristic", "rtl_timer_xgb"])
     parser.add_argument("--rtl-timer-timing-model", type=str, default="")
     parser.add_argument("--rtl-timer-area-model", type=str, default="")
@@ -59,9 +66,13 @@ def main() -> None:
     config = EngineConfig(
         iterations=args.iterations,
         rollout_depth=args.rollout_depth,
+        mcts_exploration=args.mcts_exploration,
+        mcts_rollout_policy=args.mcts_rollout_policy,
+        mcts_rollout_branching=max(1, args.mcts_rollout_branching),
         memory_path=args.memory_path,
         timing_violation_threshold=args.timing_violation_threshold,
-        enable_semantic_penalty=not args.disable_semantic_penalty,
+        enable_semantic_penalty=False,
+        semantic_penalty_scale=0.0,
         surrogate_backend=args.surrogate_backend,
         rtl_timer_timing_model=args.rtl_timer_timing_model,
         rtl_timer_area_model=args.rtl_timer_area_model,
